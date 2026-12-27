@@ -38,6 +38,168 @@ android {
 }
 
 dependencies {
+
+    tasks.register("packSketchwareLib") {
+    doLast {
+        def outDir = layout.buildDirectory.dir("sketchware_lib/prime_adb").get().asFile
+        if (outDir.exists()) outDir.deleteDir()
+        outDir.mkdirs()
+
+        def mergedJar = new File(outDir, "classes.jar")
+        def report = new StringBuilder()
+        def seen = new java.util.HashSet<String>()
+        def servicesMap = new java.util.LinkedHashMap<String, java.util.List<String>>()
+        def maxMajor = 0
+        def soList = new java.util.ArrayList<String>()
+        def resWarnings = new java.util.ArrayList<String>()
+
+        def shouldSkip = { String name ->
+            if (name == null || name.isEmpty() || name.endsWith("/")) return true
+            if (name == "META-INF/MANIFEST.MF") return true
+            if (name.startsWith("META-INF/versions/")) return true
+            if (name.startsWith("META-INF/")) {
+                def up = name.toUpperCase(java.util.Locale.ROOT)
+                if (up.endsWith(".SF") || up.endsWith(".DSA") || up.endsWith(".RSA")) return true
+                if (up.startsWith("META-INF/LICENSE") || up.startsWith("META-INF/NOTICE") || up == "META-INF/DEPENDENCIES") return true
+            }
+            if (name == "module-info.class") return true
+            return false
+        }
+
+        def zos = new java.util.zip.ZipOutputStream(
+                new java.io.BufferedOutputStream(new java.io.FileOutputStream(mergedJar)))
+        try {
+            def copyStreamIntoJar = { java.io.InputStream is, String entryName ->
+                if (shouldSkip(entryName)) return
+                if (entryName.startsWith("META-INF/services/")) {
+                    def text = new String(is.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8)
+                    def list = servicesMap.get(entryName)
+                    if (list == null) {
+                        list = new java.util.ArrayList<String>()
+                        servicesMap.put(entryName, list)
+                    }
+                    text.readLines().each { String ln ->
+                        def trimmed = ln.trim()
+                        if (!trimmed.isEmpty() && !list.contains(trimmed)) {
+                            list.add(trimmed)
+                        }
+                    }
+                    return
+                }
+                if (!seen.add(entryName)) return
+                def bytes = is.readAllBytes()
+                if (entryName.endsWith(".class") && bytes.length >= 8) {
+                    int major = ((bytes[6] & 0xFF) << 8) | (bytes[7] & 0xFF)
+                    if (major > maxMajor) maxMajor = major
+                }
+                zos.putNextEntry(new java.util.zip.ZipEntry(entryName))
+                zos.write(bytes)
+                zos.closeEntry()
+            }
+
+            def processNestedJar = { java.io.InputStream jarStream ->
+                def zis = new java.util.zip.ZipInputStream(new java.io.BufferedInputStream(jarStream))
+                java.util.zip.ZipEntry e
+                while ((e = zis.getNextEntry()) != null) {
+                    if (!e.isDirectory()) {
+                        copyStreamIntoJar(zis, e.getName())
+                    }
+                    zis.closeEntry()
+                }
+            }
+
+            def artifacts = configurations.debugRuntimeClasspath.resolve().toList().sort { it.name }
+            report.append("=== ARTIFACTS (" + artifacts.size() + ") ===\n")
+            artifacts.each { File f ->
+                report.append(" - " + f.name + " (" + Math.round(f.length() / 1024.0) + " KB)\n")
+                if (f.name.endsWith(".jar")) {
+                    def zf = new java.util.zip.ZipFile(f)
+                    try {
+                        def entries = zf.entries()
+                        while (entries.hasMoreElements()) {
+                            def e = entries.nextElement()
+                            if (!e.isDirectory()) {
+                                def is = zf.getInputStream(e)
+                                try {
+                                    copyStreamIntoJar(is, e.getName())
+                                } finally {
+                                    is.close()
+                                }
+                            }
+                        }
+                    } finally {
+                        zf.close()
+                    }
+                } else if (f.name.endsWith(".aar")) {
+                    def zf = new java.util.zip.ZipFile(f)
+                    try {
+                        def entries = zf.entries()
+                        while (entries.hasMoreElements()) {
+                            def e = entries.nextElement()
+                            def n = e.getName()
+                            if (e.isDirectory()) continue
+                            if (n == "classes.jar" || (n.startsWith("libs/") && n.endsWith(".jar"))) {
+                                def is = zf.getInputStream(e)
+                                try {
+                                    processNestedJar(is)
+                                } finally {
+                                    is.close()
+                                }
+                            } else if (n.startsWith("jni/") && n.endsWith(".so")) {
+                                def target = new File(outDir, n)
+                                target.parentFile.mkdirs()
+                                def is = zf.getInputStream(e)
+                                try {
+                                    target.bytes = is.readAllBytes()
+                                } finally {
+                                    is.close()
+                                }
+                                soList.add(n)
+                            } else if (n.startsWith("assets/")) {
+                                def target = new File(outDir, n)
+                                target.parentFile.mkdirs()
+                                def is = zf.getInputStream(e)
+                                try {
+                                    target.bytes = is.readAllBytes()
+                                } finally {
+                                    is.close()
+                                }
+                            } else if (n.startsWith("res/")) {
+                                resWarnings.add(f.name + ": " + n)
+                            }
+                        }
+                    } finally {
+                        zf.close()
+                    }
+                }
+            }
+
+            servicesMap.each { String sName, java.util.List<String> lines ->
+                if (seen.add(sName)) {
+                    zos.putNextEntry(new java.util.zip.ZipEntry(sName))
+                    def content = lines.join("\n") + "\n"
+                    zos.write(content.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+                    zos.closeEntry()
+                }
+            }
+        } finally {
+            zos.close()
+        }
+
+        report.append("\n=== INFO ===\n")
+        report.append("Max class major version: " + maxMajor + " (52=Java8, 55=Java11, 61=Java17)\n")
+        report.append("Total entries in classes.jar: " + seen.size() + "\n")
+        report.append("classes.jar size: " + Math.round(mergedJar.length() / 1024.0) + " KB\n")
+        report.append("\n=== NATIVE .SO (" + soList.size() + ") ===\n")
+        soList.sort().each { report.append(" - " + it + "\n") }
+        report.append("\n=== RES WARNINGS (" + resWarnings.size() + ") ===\n")
+        resWarnings.take(20).each { report.append(" - " + it + "\n") }
+
+        new File(outDir, "DAFTAR_ISI.txt").text = report.toString()
+        println(report.toString())
+    }
+}
+
     implementation "com.github.MuntashirAkon:libadb-android:3.1.0"
     implementation "org.conscrypt:conscrypt-android:2.5.2"
     implementation "org.bouncycastle:bcpkix-jdk15to18:1.81"
